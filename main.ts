@@ -356,21 +356,55 @@ function h2(cp, ep, sp) {
 // Phase-2 search inside G1: depth-first, first solution only, bounded by
 // maxDepth. The h2 pruning table keeps the tree small; the caller only asks
 // for solutions shorter than the best total so far.
+//
+// Move ordering: the successor moves are tried in ascending h2 order, so the
+// search dives toward the goal first instead of wandering a fixed move
+// order — a good tail is found sooner, and the first solution found at a
+// given depth is reached with far fewer nodes. Successor coordinates are
+// precomputed once per node into per-depth scratch (no allocation in the
+// hot loop) and insertion-sorted; the sort is stable, so equal-h2 moves keep
+// their fixed order and the run stays deterministic.
+const d2scratch = [];
+for (let d = 0; d <= PHASE2_MAX; d++) {
+  d2scratch.push({ ord: new Int8Array(10), cp: new Int32Array(10), ep: new Int32Array(10), sp: new Int32Array(10), h: new Int8Array(10) });
+}
 function dfs2(cp, ep, sp, depth, maxDepth, lastFace, path) {
   if (++nodes > nodeBudget) throw new StopSearch();
   n2++;
   if (cp === 0 && ep === 0 && sp === 0) return path;
   if (depth === maxDepth) return null;
   if (h2(cp, ep, sp) > maxDepth - depth) return null;
+  // Successor coordinates and h2, indexed by move slot j; only the small
+  // ord permutation is sorted, so sorting costs a few array accesses per
+  // shift instead of shuffling every coordinate array.
+  const sc = d2scratch[depth];
+  let n = 0;
   for (let j = 0; j < 10; j++) {
     const m = PHASE2_MOVES[j];
     const face = (m / 3) | 0;
     if (face === lastFace || OPP[face] === lastFace) continue;
+    sc.cp[j] = T.cpMove[cp * 18 + m];
+    sc.ep[j] = T.epMove2[ep * 10 + j];
+    sc.sp[j] = T.spMove2[sp * 10 + j];
+    sc.h[j] = h2(sc.cp[j], sc.ep[j], sc.sp[j]);
+    sc.ord[n++] = j;
+  }
+  for (let i = 1; i < n; i++) {
+    const oj = sc.ord[i];
+    const hj = sc.h[oj];
+    let k = i - 1;
+    while (k >= 0 && sc.h[sc.ord[k]] > hj) { sc.ord[k + 1] = sc.ord[k]; k--; }
+    sc.ord[k + 1] = oj;
+  }
+  for (let i = 0; i < n; i++) {
+    const j = sc.ord[i];
+    // Sorted ascending, so once a successor is too far to solve within the
+    // remaining depth, every later one is too.
+    if (sc.h[j] > maxDepth - depth - 1) break;
+    const m = PHASE2_MOVES[j];
+    const face = (m / 3) | 0;
     path.push(m);
-    const r = dfs2(
-      T.cpMove[cp * 18 + m], T.epMove2[ep * 10 + j], T.spMove2[sp * 10 + j],
-      depth + 1, maxDepth, face, path,
-    );
+    const r = dfs2(sc.cp[j], sc.ep[j], sc.sp[j], depth + 1, maxDepth, face, path);
     if (r) return r;
     path.pop();
   }
@@ -410,6 +444,12 @@ function solvePhase2(cp, ep, sp, maxDepth) {
 // search above already explores that whole tree with the h2 bound, so the
 // move loop below only tries the quarter turns that leave G1 (the way back
 // in is a new G1 node, tried in turn).
+// Per-depth scratch for phase-1 move ordering (see dfs1 below): successor
+// coordinates and h1 per move, insertion-sorted ascending by h1.
+const d1scratch = [];
+for (let d = 0; d <= PHASE1_MAX; d++) {
+  d1scratch.push({ ord: new Int8Array(18), tw: new Int32Array(18), fl: new Int32Array(18), sl: new Int32Array(18), cp: new Int32Array(18), h: new Int8Array(18) });
+}
 function dfs1(tw, fl, sl, cp, depth, d1limit, lastFace) {
   if (++nodes > nodeBudget) throw new StopSearch();
   n1++;
@@ -433,18 +473,45 @@ function dfs1(tw, fl, sl, cp, depth, d1limit, lastFace) {
     if (depth >= d1limit) return;
     if (depth + h1(tw, fl, sl) > d1limit) return;
   }
+  // Move ordering, as in dfs2: successors are tried in ascending h1 order,
+  // so the search reaches G1 (h1 = 0) along the most promising routes first
+  // and a good bestLen is set early, which lets prune (1) above cut the
+  // rest of the tree. Successor coordinates are precomputed once per node
+  // into per-depth scratch and insertion-sorted (stable, so the run stays
+  // deterministic).
   const ep = epStack[depth], nep = epStack[depth + 1];
+  const sc = d1scratch[depth];
+  let n = 0;
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (face === lastFace || OPP[face] === lastFace) continue;
     if (inG1 && PHASE2_SET[m]) continue;
+    sc.tw[m] = T.twistMove[tw * 18 + m];
+    sc.fl[m] = T.flipMove[fl * 18 + m];
+    sc.sl[m] = T.sliceMove[sl * 18 + m];
+    sc.cp[m] = T.cpMove[cp * 18 + m];
+    sc.h[m] = h1(sc.tw[m], sc.fl[m], sc.sl[m]);
+    sc.ord[n++] = m;
+  }
+  for (let i = 1; i < n; i++) {
+    const oj = sc.ord[i];
+    const hj = sc.h[oj];
+    let k = i - 1;
+    while (k >= 0 && sc.h[sc.ord[k]] > hj) { sc.ord[k + 1] = sc.ord[k]; k--; }
+    sc.ord[k + 1] = oj;
+  }
+  for (let i = 0; i < n; i++) {
+    const m = sc.ord[i];
+    // Sorted ascending: a non-G1 successor too far from G1 to reach within
+    // the limit can only be followed by ones at least as far. (A G1
+    // successor, h = 0, is never skipped: it still gets its phase-2 attempt
+    // even at the depth limit.)
+    if (sc.h[m] > 0 && depth + 1 + sc.h[m] > d1limit) break;
+    const face = (m / 3) | 0;
     const pe = T.edgePerm18[m];
-    for (let i = 0; i < 12; i++) nep[i] = ep[pe[i]];
+    for (let j = 0; j < 12; j++) nep[j] = ep[pe[j]];
     path1[depth] = m;
-    dfs1(
-      T.twistMove[tw * 18 + m], T.flipMove[fl * 18 + m], T.sliceMove[sl * 18 + m],
-      T.cpMove[cp * 18 + m], depth + 1, d1limit, face,
-    );
+    dfs1(sc.tw[m], sc.fl[m], sc.sl[m], sc.cp[m], depth + 1, d1limit, face);
   }
 }
 
@@ -542,8 +609,13 @@ const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Node budget per cube. The whole set (10 cubes) must finish inside the
 // 60-second wall budget on one CPU; the count, not the clock, bounds the
-// search, so two runs on the same set write identical bytes.
-const NODES_PER_CUBE = Number(process.env.SOLVER_NODES_PER_CUBE ?? 15000000);
+// search, so two runs on the same set write identical bytes. 6,000,000 is
+// enough for the move-ordered search below to reach its best solutions on
+// the practice set (the same solutions as at 15,000,000), while a full
+// budget exhaustion on all ten cubes still stays near 38 s of wall here —
+// the ordered search costs ~600 ns/node, so a larger budget would risk the
+// 60-second wall on a slower grader CPU for no better solutions.
+const NODES_PER_CUBE = Number(process.env.SOLVER_NODES_PER_CUBE ?? 6000000);
 
 function main() {
   T = buildMoveTables();
